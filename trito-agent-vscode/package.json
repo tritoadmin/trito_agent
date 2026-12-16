@@ -3,6 +3,7 @@
   "displayName": "Trito Local Agent",
   "description": "Sidebar Webview chat connected to Spring Boot + LM Studio Agent",
   "version": "0.1.0",
+  "icon": "images/icon.png",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -24,7 +25,7 @@
         {
           "id": "tritoAgentContainer",
           "title": "Trito Agent",
-          "icon": "media/chat-icon.svg"
+          "icon": "resources/trito_agent_sidebar.svg"
         }
       ]
     },

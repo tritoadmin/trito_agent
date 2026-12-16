@@ -7,8 +7,37 @@ spring:
         options:
           model: qwen/qwen4-35b-a3b
           temperature: 0.2
+          max-tokens: 8192
 
 logging:
   level:
     kr.co.trito.agent: DEBUG
     org.springframework.ai: DEBUG
+
+agent:
+  http-client:
+    pool-name: trito-llm-pool
+    max-connections: 100
+    max-idle-seconds: 15
+    max-life-seconds: 60
+    pending-acquire-timeout-seconds: 10
+    connect-timeout-seconds: 5
+    response-timeout-seconds: 120
+    max-in-memory-mb: 10
+    max-retries: 2
+    retry-backoff-millis: 300
+  internal-api:
+    base-url: http://localhost:9090
+    api-key: sk-lm-aKIy8hJA:Pe4FohCEqxZPXAxcYfPh
+    #bearer-token: ${INTERNAL_API_BEARER_TOKEN:}
+    connect-timeout-seconds: 3
+    read-timeout-seconds: 10
+  tools:
+    timeout-seconds: 5
+    service-urls:
+      internal-api: http://localhost:9090/actuator/health
+      lmstudio: http://www.trito.co.kr:1234/v1/models
+  file-tool:
+    base-dir: D:/dev        # 실제 작업 대상 폴더 경로로 변경
+    backup-on-overwrite: true           # 덮어쓰기/치환 전 .bak 자동 백업
+    max-read-bytes: 200000              # 최대 읽기 크기 (200KB)

@@ -1,10 +1,18 @@
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 
+const MAX_MESSAGE_LENGTH = 16_000;
+
+interface WebviewIncomingMessage {
+  type?: unknown;
+  text?: unknown;
+}
+
 export class AgentViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = 'tritoAgent.chatView';
   private view?: vscode.WebviewView;
   private readonly conversationId: string;
+  private currentAbort?: AbortController;
 
   constructor(private readonly extensionUri: vscode.Uri) {
     this.conversationId = `vscode-${crypto.randomUUID().slice(0, 8)}`;
@@ -20,34 +28,117 @@ export class AgentViewProvider implements vscode.WebviewViewProvider {
 
     webviewView.webview.html = this.getHtml(webviewView.webview);
 
-    webviewView.webview.onDidReceiveMessage(async (msg) => {
-      if (msg?.type === 'sendMessage') {
-        const text = String(msg.text ?? '').trim();
-        if (!text) return;
+    webviewView.onDidDispose(() => {
+      this.currentAbort?.abort();
+      this.currentAbort = undefined;
+      this.view = undefined;
+    });
 
-        await this.handleStreamRequest(text);
+    webviewView.webview.onDidReceiveMessage(async (rawMsg: WebviewIncomingMessage) => {
+      if (!rawMsg || typeof rawMsg !== 'object') {
+        return;
+      }
+
+      // 중단 요청 처리
+      if (rawMsg.type === 'stopMessage') {
+        if (this.currentAbort) {
+          this.currentAbort.abort();
+          this.postToWebview({ type: 'stopped' });
+        }
+        return;
+      }
+
+      if (rawMsg.type !== 'sendMessage') {
+        return;
+      }
+      if (typeof rawMsg.text !== 'string') {
+        return;
+      }
+
+      const text = rawMsg.text.trim();
+      if (!text) {
+        return;
+      }
+
+      if (text.length > MAX_MESSAGE_LENGTH) {
+        this.postToWebview({
+          type: 'error',
+          error: `입력 길이가 최대 허용치(${MAX_MESSAGE_LENGTH}자)를 초과했습니다.`
+        });
+        return;
+      }
+
+      // 이전 스트림 요청이 있으면 먼저 중단
+      this.currentAbort?.abort();
+      const controller = new AbortController();
+      this.currentAbort = controller;
+
+      try {
+        await this.handleStreamRequest(text, controller.signal);
+      } finally {
+        if (this.currentAbort === controller) {
+          this.currentAbort = undefined;
+        }
       }
     });
   }
 
-  private async handleStreamRequest(message: string): Promise<void> {
+  private resolveValidatedBaseUrl(): URL | undefined {
     const config = vscode.workspace.getConfiguration('tritoAgent');
-    const baseUrl = config.get<string>('baseUrl', 'http://localhost:9090').replace(/\/+$/, '');
+    const raw = (config.get<string>('baseUrl', 'http://localhost:9090') ?? '').trim();
 
-    const url = new URL('/api/agent/stream', baseUrl);
-    url.searchParams.set('conversationId', this.conversationId);
-    url.searchParams.set('message', message);
+    if (!raw) {
+      return undefined;
+    }
+
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return undefined;
+      }
+      return parsed;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async handleStreamRequest(message: string, signal: AbortSignal): Promise<void> {
+    const baseUrlObj = this.resolveValidatedBaseUrl();
+    if (!baseUrlObj) {
+      this.postToWebview({
+        type: 'error',
+        error: '유효하지 않은 tritoAgent.baseUrl 설정입니다. http:// 또는 https:// 주소를 입력하세요.'
+      });
+      return;
+    }
+
+    const baseNormalized = baseUrlObj.toString().replace(/\/+$/, '');
+    const url = new URL('/api/agent/stream', baseNormalized);
+    // conversationId는 POST body로 전송 (URL 노출 방지)
+    // message는 POST body로 전송 (URL 노출/길이 제한 방지)
 
     try {
       const response = await fetch(url.toString(), {
-        method: 'GET',
-        headers: { Accept: 'text/event-stream' }
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream'
+        },
+        body: JSON.stringify({
+          conversationId: this.conversationId,
+          message
+        }),
+        signal
       });
+
+      if (signal.aborted) {
+        return;
+      }
 
       if (!response.ok || !response.body) {
         this.postToWebview({
           type: 'error',
-          error: `HTTP ${response.status} ${response.statusText}`
+          error: `요청 실패 (HTTP ${response.status})`
         });
         return;
       }
@@ -57,8 +148,15 @@ export class AgentViewProvider implements vscode.WebviewViewProvider {
       let buffer = '';
 
       while (true) {
+        if (signal.aborted) {
+          await reader.cancel().catch(() => {});
+          return;
+        }
+
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          break;
+        }
 
         buffer += decoder.decode(value, { stream: true });
         const events = buffer.split(/\r?\n\r?\n/);
@@ -79,13 +177,20 @@ export class AgentViewProvider implements vscode.WebviewViewProvider {
         }
       }
 
+      if (signal.aborted) {
+        return;
+      }
+
       if (buffer.trim().length > 0) {
         this.postToWebview({ type: 'chunk', text: buffer.trim() });
       }
 
       this.postToWebview({ type: 'done' });
     } catch (err: unknown) {
-      const errMsg = err instanceof Error ? err.message : String(err);
+      if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
+      const errMsg = err instanceof Error ? err.message : '알 수 없는 통신 오류';
       this.postToWebview({ type: 'error', error: errMsg });
     }
   }
@@ -103,10 +208,10 @@ export class AgentViewProvider implements vscode.WebviewViewProvider {
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'none'; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';" />
+        content="default-src 'none'; style-src ${cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Trito Agent</title>
-  <style>
+  <style nonce="${nonce}">
     body {
       font-family: var(--vscode-font-family);
       font-size: var(--vscode-font-size);
@@ -186,8 +291,8 @@ export class AgentViewProvider implements vscode.WebviewViewProvider {
 <body>
   <div id="messages"></div>
   <form id="input-area">
-    <textarea id="prompt" placeholder="질문을 입력하세요 (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
-    <button id="sendBtn" type="submit">전송</button>
+    <textarea id="prompt" maxlength="16000" placeholder="질문을 입력하세요 (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
+    <button id="sendBtn" type="submit">전송</button>\r\n    <button id="stopBtn" type="button" style="display:none;">중단</button>
   </form>
 
   <script nonce="${nonce}">
@@ -195,7 +300,7 @@ export class AgentViewProvider implements vscode.WebviewViewProvider {
     const messagesEl = document.getElementById('messages');
     const formEl = document.getElementById('input-area');
     const promptEl = document.getElementById('prompt');
-    const sendBtn = document.getElementById('sendBtn');
+    const sendBtn = document.getElementById('sendBtn');\r\n    const stopBtn = document.getElementById('stopBtn');
 
     let currentAssistantEl = null;
 
@@ -211,6 +316,7 @@ export class AgentViewProvider implements vscode.WebviewViewProvider {
     function setBusy(busy) {
       sendBtn.disabled = busy;
       promptEl.disabled = busy;
+      stopBtn.style.display = busy ? '' : 'none';
     }
 
     formEl.addEventListener('submit', (e) => {
@@ -226,6 +332,11 @@ export class AgentViewProvider implements vscode.WebviewViewProvider {
       vscode.postMessage({ type: 'sendMessage', text });
     });
 
+    stopBtn.addEventListener('click', () => {
+      if (!sendBtn.disabled) return;
+      vscode.postMessage({ type: 'stopMessage' });
+    });
+
     promptEl.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
@@ -235,14 +346,24 @@ export class AgentViewProvider implements vscode.WebviewViewProvider {
 
     window.addEventListener('message', (event) => {
       const msg = event.data;
-      if (msg.type === 'chunk' && currentAssistantEl) {
+      if (!msg || typeof msg !== 'object') return;
+
+      if (msg.type === 'chunk' && typeof msg.text === 'string' && currentAssistantEl) {
         currentAssistantEl.textContent += msg.text;
         messagesEl.scrollTop = messagesEl.scrollHeight;
+      } else if (msg.type === 'stopped') {
+        if (currentAssistantEl) {
+          currentAssistantEl.textContent += '\n\n[사용자에 의해 중단됨]';
+          messagesEl.scrollTop = messagesEl.scrollHeight;
+        }
+        currentAssistantEl = null;
+        setBusy(false);
+        promptEl.focus();
       } else if (msg.type === 'done') {
         currentAssistantEl = null;
         setBusy(false);
         promptEl.focus();
-      } else if (msg.type === 'error') {
+      } else if (msg.type === 'error' && typeof msg.error === 'string') {
         if (currentAssistantEl && !currentAssistantEl.textContent) {
           currentAssistantEl.remove();
         }
