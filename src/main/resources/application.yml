@@ -1,0 +1,8 @@
+spring:
+  application:
+    name: trito_agent
+  profiles:
+    default: local
+
+server:
+  port: 9090

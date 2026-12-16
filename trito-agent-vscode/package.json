@@ -1,0 +1,50 @@
+{
+  "name": "trito-agent-vscode",
+  "displayName": "Trito Local Agent",
+  "description": "Sidebar Webview chat connected to Spring Boot + LM Studio Agent",
+  "version": "0.1.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "Trito Agent",
+      "properties": {
+        "tritoAgent.baseUrl": {
+          "type": "string",
+          "default": "http://localhost:9090",
+          "description": "Spring Boot Agent 서버 기본 URL"
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "tritoAgentContainer",
+          "title": "Trito Agent",
+          "icon": "media/chat-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "tritoAgentContainer": [
+        {
+          "type": "webview",
+          "id": "tritoAgent.chatView",
+          "name": "Agent Chat"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.3.0"
+  }
+}

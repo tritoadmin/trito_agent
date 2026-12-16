@@ -1,0 +1,14 @@
+spring:
+  ai:
+    openai:
+      base-url: http://www.trito.co.kr:1234
+      api-key: sk-lm-aKIy8hJA:Pe4FohCEqxZPXAxcYfPh
+      chat:
+        options:
+          model: qwen/qwen4-35b-a3b
+          temperature: 0.2
+
+logging:
+  level:
+    kr.co.trito.agent: DEBUG
+    org.springframework.ai: DEBUG
