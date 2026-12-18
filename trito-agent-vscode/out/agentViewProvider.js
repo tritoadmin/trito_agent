@@ -3,11 +3,13 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.AgentViewProvider = void 0;
 const vscode = require("vscode");
 const crypto = require("crypto");
+const MAX_MESSAGE_LENGTH = 16_000;
 class AgentViewProvider {
     extensionUri;
     static viewType = 'tritoAgent.chatView';
     view;
     conversationId;
+    currentAbort;
     constructor(extensionUri) {
         this.extensionUri = extensionUri;
         this.conversationId = `vscode-${crypto.randomUUID().slice(0, 8)}`;
@@ -19,30 +21,86 @@ class AgentViewProvider {
             localResourceRoots: [this.extensionUri]
         };
         webviewView.webview.html = this.getHtml(webviewView.webview);
-        webviewView.webview.onDidReceiveMessage(async (msg) => {
-            if (msg?.type === 'sendMessage') {
-                const text = String(msg.text ?? '').trim();
-                if (!text)
-                    return;
-                await this.handleStreamRequest(text);
+        webviewView.onDidDispose(() => {
+            this.currentAbort?.abort();
+            this.currentAbort = undefined;
+            this.view = undefined;
+        });
+        webviewView.webview.onDidReceiveMessage(async (rawMsg) => {
+            if (!rawMsg || typeof rawMsg !== 'object' || rawMsg.type !== 'sendMessage') {
+                return;
+            }
+            if (typeof rawMsg.text !== 'string') {
+                return;
+            }
+            const text = rawMsg.text.trim();
+            if (!text) {
+                return;
+            }
+            if (text.length > MAX_MESSAGE_LENGTH) {
+                this.postToWebview({
+                    type: 'error',
+                    error: `입력 길이가 최대 허용치(${MAX_MESSAGE_LENGTH}자)를 초과했습니다.`
+                });
+                return;
+            }
+            // 이전 스트림 요청이 있으면 먼저 중단
+            this.currentAbort?.abort();
+            const controller = new AbortController();
+            this.currentAbort = controller;
+            try {
+                await this.handleStreamRequest(text, controller.signal);
+            }
+            finally {
+                if (this.currentAbort === controller) {
+                    this.currentAbort = undefined;
+                }
             }
         });
     }
-    async handleStreamRequest(message) {
+    resolveValidatedBaseUrl() {
         const config = vscode.workspace.getConfiguration('tritoAgent');
-        const baseUrl = config.get('baseUrl', 'http://localhost:9090').replace(/\/+$/, '');
-        const url = new URL('/api/agent/stream', baseUrl);
+        const raw = (config.get('baseUrl', 'http://localhost:9090') ?? '').trim();
+        if (!raw) {
+            return undefined;
+        }
+        try {
+            const parsed = new URL(raw);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                return undefined;
+            }
+            return parsed;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    async handleStreamRequest(message, signal) {
+        const baseUrlObj = this.resolveValidatedBaseUrl();
+        if (!baseUrlObj) {
+            this.postToWebview({
+                type: 'error',
+                error: '유효하지 않은 tritoAgent.baseUrl 설정입니다. http:// 또는 https:// 주소를 입력하세요.'
+            });
+            return;
+        }
+        const baseNormalized = baseUrlObj.toString().replace(/\/+$/, '');
+        const url = new URL('/api/agent/stream', baseNormalized);
         url.searchParams.set('conversationId', this.conversationId);
         url.searchParams.set('message', message);
         try {
             const response = await fetch(url.toString(), {
                 method: 'GET',
-                headers: { Accept: 'text/event-stream' }
+                headers: { Accept: 'text/event-stream' },
+                signal
             });
+            if (signal.aborted) {
+                return;
+            }
             if (!response.ok || !response.body) {
                 this.postToWebview({
                     type: 'error',
-                    error: `HTTP ${response.status} ${response.statusText}`
+                    error: `요청 실패 (HTTP ${response.status})`
                 });
                 return;
             }
@@ -50,9 +108,14 @@ class AgentViewProvider {
             const decoder = new TextDecoder('utf-8');
             let buffer = '';
             while (true) {
+                if (signal.aborted) {
+                    await reader.cancel().catch(() => { });
+                    return;
+                }
                 const { value, done } = await reader.read();
-                if (done)
+                if (done) {
                     break;
+                }
                 buffer += decoder.decode(value, { stream: true });
                 const events = buffer.split(/\r?\n\r?\n/);
                 buffer = events.pop() ?? '';
@@ -69,13 +132,19 @@ class AgentViewProvider {
                     }
                 }
             }
+            if (signal.aborted) {
+                return;
+            }
             if (buffer.trim().length > 0) {
                 this.postToWebview({ type: 'chunk', text: buffer.trim() });
             }
             this.postToWebview({ type: 'done' });
         }
         catch (err) {
-            const errMsg = err instanceof Error ? err.message : String(err);
+            if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+                return;
+            }
+            const errMsg = err instanceof Error ? err.message : '알 수 없는 통신 오류';
             this.postToWebview({ type: 'error', error: errMsg });
         }
     }
@@ -90,10 +159,10 @@ class AgentViewProvider {
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'none'; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';" />
+        content="default-src 'none'; style-src ${cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Trito Agent</title>
-  <style>
+  <style nonce="${nonce}">
     body {
       font-family: var(--vscode-font-family);
       font-size: var(--vscode-font-size);
@@ -173,7 +242,7 @@ class AgentViewProvider {
 <body>
   <div id="messages"></div>
   <form id="input-area">
-    <textarea id="prompt" placeholder="질문을 입력하세요 (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
+    <textarea id="prompt" maxlength="16000" placeholder="질문을 입력하세요 (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
     <button id="sendBtn" type="submit">전송</button>
   </form>
 
@@ -222,14 +291,16 @@ class AgentViewProvider {
 
     window.addEventListener('message', (event) => {
       const msg = event.data;
-      if (msg.type === 'chunk' && currentAssistantEl) {
+      if (!msg || typeof msg !== 'object') return;
+
+      if (msg.type === 'chunk' && typeof msg.text === 'string' && currentAssistantEl) {
         currentAssistantEl.textContent += msg.text;
         messagesEl.scrollTop = messagesEl.scrollHeight;
       } else if (msg.type === 'done') {
         currentAssistantEl = null;
         setBusy(false);
         promptEl.focus();
-      } else if (msg.type === 'error') {
+      } else if (msg.type === 'error' && typeof msg.error === 'string') {
         if (currentAssistantEl && !currentAssistantEl.textContent) {
           currentAssistantEl.remove();
         }

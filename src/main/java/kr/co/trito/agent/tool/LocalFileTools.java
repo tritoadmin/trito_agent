@@ -20,7 +20,7 @@ public class LocalFileTools {
 
     private static final Set<String> ALLOWED_EXTENSIONS = Set.of(
             ".txt", ".md", ".log", ".json", ".yml", ".yaml",
-            ".xml", ".csv", ".properties", ".java", ".ts", ".js", ".sql"
+            ".xml", ".csv", ".properties", ".java", ".ts", ".js", ".sql", ".gradle"
     );
 
     private final Path baseDir;

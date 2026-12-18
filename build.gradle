@@ -39,6 +39,16 @@ dependencyManagement {
     }
 }
 
+// 일반 jar(라이브러리용 plain jar) 생성 비활성화 (실행 가능한 bootJar만 남길 때)
+tasks.named('jar') {
+    enabled = false
+}
+
+// 실행 가능한 jar 파일명 지정 (예: app.jar)
+tasks.named('bootJar') {
+    archiveFileName = 'app.jar'
+}
+
 tasks.named('test') {
     useJUnitPlatform()
 }
